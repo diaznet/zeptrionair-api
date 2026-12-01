@@ -4,11 +4,16 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.2.1]
+
 ### Added
 - Test fixtures from four more devices: two 3340-4-B (2× dimmer, 3× on/off light) and a 3340-2-B dimmer, all with older button faces without Smartfront, and a 3340-2-B with Smartfront `920-3304.36.ZS`. WebSocket captures of a button face without Smartfront and of a short and a long Smartbutton press.
 
 ### Changed
 - `docs/protocol.md`: dimmer reporting confirmed on hardware; full dim time measured at about 5.5 s (was reported as 3.4 s); unused channels report `val` `-1` on the 3340-4-B; button faces without Smartfront send no `eid2`; one `eid2` frame per press and release, also for long presses.
+- Dev dependencies and the `setup-uv` action updated.
+
+Thanks to [polar-gith](https://github.com/polar-gith) for the captures and measurements.
 
 ## [0.2.0]
 
@@ -58,7 +63,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Simulated device for tests (`zeptrionair_api.testing.FakeZeptrionDevice`).
 - Protocol reference `docs/protocol.md`.
 
-[Unreleased]: https://github.com/diaznet/zeptrionair-api/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/diaznet/zeptrionair-api/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/diaznet/zeptrionair-api/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/diaznet/zeptrionair-api/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/diaznet/zeptrionair-api/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/diaznet/zeptrionair-api/releases/tag/v0.1.0

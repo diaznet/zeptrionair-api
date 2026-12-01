@@ -113,6 +113,11 @@ uv run pytest --cov
 uv run ruff check . && uv run ruff format --check . && uv run mypy src
 ```
 
+## Contributors
+
+- [diaznet](https://github.com/diaznet): author and maintainer.
+- [polar-gith](https://github.com/polar-gith): fixtures and measurements from 3340-4-B units, dimmers and button faces without Smartfront.
+
 ## Disclaimer
 
 Not affiliated with or endorsed by Feller AG. "zeptrion" and "zeptrionAIR" are trademarks of Feller AG. The WebSocket endpoint was first used by [heldchen/ha-zeptrion-air](https://github.com/heldchen/ha-zeptrion-air) (MIT).
