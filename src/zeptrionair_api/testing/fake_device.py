@@ -97,6 +97,7 @@ class FakeZeptrionDevice:
         btfu: str | None = "0,0,1000,1000,8501,8602,4501,4602",
         smartfront_type: str = "920-3305.36.ZU",
         smartbuttons: bool = True,
+        smartbutton_base: str = "smartbt",
         sensors: dict[str, str] | None = None,
         websocket: bool = True,
         mac: str = "02:00:00:00:00:01",
@@ -116,6 +117,8 @@ class FakeZeptrionDevice:
         self.btfu = btfu
         self.smartfront_type = smartfront_type
         self.smartbuttons = smartbuttons
+        #: Path segment of the programming resources: "smartbt" (seen on hardware) or "smartfront".
+        self.smartbutton_base = smartbutton_base
         self.sensors = (
             sensors if sensors is not None else {"temp": "24.50C", "lux": "none", "hum": "none"}
         )
@@ -145,6 +148,10 @@ class FakeZeptrionDevice:
         self.delay: float = 0.0
         self.malformed_xml: bool = False
         self.offline: bool = False
+        self.drop_next: int = 0  # close the connection of the next requests without answering
+        self.skip_change_frames: int = 0  # leave out the eid1 frame of the next changes
+        #: Headers of the requests received, in order.
+        self.request_headers: list[dict[str, str]] = []
 
         self._clients: set[web.WebSocketResponse] = set()
         self._tasks: dict[int, asyncio.Task[None]] = {}
@@ -213,7 +220,10 @@ class FakeZeptrionDevice:
         if channel.value == value:
             return
         channel.value = value
-        await self._broadcast({"eid1": {"ch": number, "val": value}})
+        if self.skip_change_frames:
+            self.skip_change_frames -= 1
+        else:
+            await self._broadcast({"eid1": {"ch": number, "val": value}})
         async with self._changed:
             self._changed.notify_all()
 
@@ -531,6 +541,12 @@ class FakeZeptrionDevice:
         path = "/" + request.match_info["path"]
         body = await request.text() if request.can_read_body else ""
         self.requests.append((request.method, path, body))
+        self.request_headers.append(dict(request.headers))
+        if self.drop_next and path != "/zrap/ws":
+            self.drop_next -= 1
+            if request.transport is not None:
+                request.transport.close()
+            return web.Response()
         if self.offline:
             raise web.HTTPServiceUnavailable
         if self.delay:
@@ -587,9 +603,13 @@ class FakeZeptrionDevice:
                 return self._json(self.sensors)
             case ["zapi", "smartfront", "led"] if self.btfu is not None:
                 return self._json(self.leds)
-            case ["zapi", "smartbt", "prgm"] if self.btfu is not None and self.smartbuttons:
+            case ["zapi", base, "prgm"] if (
+                base == self.smartbutton_base and self.btfu is not None and self.smartbuttons
+            ):
                 return self._json(self.programming)
-            case ["zapi", "smartbt", "prgn"] if self.btfu is not None and self.smartbuttons:
+            case ["zapi", base, "prgn"] if (
+                base == self.smartbutton_base and self.btfu is not None and self.smartbuttons
+            ):
                 return self._json({"prg": await self._wait_programming_press()})
         return self._not_found()
 
@@ -617,7 +637,9 @@ class FakeZeptrionDevice:
                     for led in self.leds:
                         if led["id"] == item.get("id") and "bg" in item:
                             led["bg"] = item["bg"]
-            case ["zapi", "smartbt", "prgm"] if self.btfu is not None and self.smartbuttons:
+            case ["zapi", base, "prgm"] if (
+                base == self.smartbutton_base and self.btfu is not None and self.smartbuttons
+            ):
                 data = json.loads(body)
                 self.programming = {"on": bool(data.get("on")), "ntm": int(data.get("ntm", 60))}
                 if self.programming["on"]:
@@ -625,7 +647,9 @@ class FakeZeptrionDevice:
                 elif self._programming_key is not None and not self._programming_key.done():
                     self._programming_key.cancel()
                 return self._json(self.programming)
-            case ["zapi", "smartbt", "prgs"] if self.btfu is not None and self.smartbuttons:
+            case ["zapi", base, "prgs"] if (
+                base == self.smartbutton_base and self.btfu is not None and self.smartbuttons
+            ):
                 size = (
                     len(request.raw_path)
                     + len(body.encode("utf-8"))

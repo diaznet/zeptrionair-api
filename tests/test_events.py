@@ -215,3 +215,119 @@ async def test_recorded_frames_are_decoded() -> None:
     assert stream._decode('{"eid1": {"ch": "x", "val": 1}}') == []
     assert stream._decode('{"eid1": {"ch": 1, "val": -1}}') == [ChannelUpdate(1, None)]
     assert stream._decode('{"other": 1}') == []
+
+
+async def test_resync_reports_change_without_frame(
+    client: ZeptrionDevice, fake: FakeZeptrionDevice
+) -> None:
+    stream = client.events(resync_after_change=0.05)
+    try:
+        await take(stream, 3)
+        await fake.set_value(1, 100)
+        assert await next_matching(stream, ChannelUpdate) == ChannelUpdate(1, 100)
+        fake.skip_change_frames = 1
+        await fake.set_value(2, 100)  # no frame; found by the resync after the last change
+        assert await next_matching(stream, ChannelUpdate) == ChannelUpdate(2, 100)
+    finally:
+        await stream.aclose()  # type: ignore[attr-defined]
+
+
+async def test_liveness_check_accepts_rssi_http_500(
+    client: ZeptrionDevice, fake: FakeZeptrionDevice
+) -> None:
+    stream = client.events(liveness_interval=0.05, reconnect=False)
+    try:
+        await take(stream, 3)
+        fake.fail_next = [500] * 9  # rssi read and its retries
+        await asyncio.sleep(0.4)
+        await fake.set_value(1, 100)
+        assert await next_matching(stream, ChannelUpdate) == ChannelUpdate(1, 100)
+    finally:
+        await stream.aclose()  # type: ignore[attr-defined]
+
+
+async def test_read_values_are_marked_not_pushed(
+    client: ZeptrionDevice, fake: FakeZeptrionDevice
+) -> None:
+    stream = client.events(resync_after_change=0.05)
+    try:
+        events = await take(stream, 3)
+        assert [e.pushed for e in events if isinstance(e, ChannelUpdate)] == [False, False]
+        await fake.set_value(1, 100)
+        pushed = await next_matching(stream, ChannelUpdate)
+        assert pushed == ChannelUpdate(1, 100)
+        assert pushed.pushed  # type: ignore[union-attr]
+        fake.skip_change_frames = 1
+        await fake.set_value(2, 100)
+        read = await next_matching(stream, ChannelUpdate)
+        assert read == ChannelUpdate(2, 100)
+        assert not read.pushed  # type: ignore[union-attr]
+    finally:
+        await stream.aclose()  # type: ignore[attr-defined]
+
+
+async def test_check_after_command_reconnects_silent_websocket(
+    client: ZeptrionDevice, fake: FakeZeptrionDevice
+) -> None:
+    """A WebSocket that stays open but sends no frame is found by the check after a command."""
+    stream = client.events(check_after_command=0.1, resync_after_change=None)
+    try:
+        await take(stream, 3)
+        fake.skip_change_frames = 1
+        await client.turn_on(2)  # no frame
+        events = await take(stream, 3)
+        assert events[0] == ChannelUpdate(2, 100)
+        assert not events[0].pushed  # type: ignore[union-attr]
+        assert events[1] == ConnectionEvent(False, "websocket", events[1].error)  # type: ignore[union-attr]
+        assert events[2] == ConnectionEvent(True, "websocket")
+    finally:
+        await stream.aclose()  # type: ignore[attr-defined]
+
+
+async def test_check_after_command_keeps_a_working_websocket(
+    client: ZeptrionDevice, fake: FakeZeptrionDevice
+) -> None:
+    stream = client.events(check_after_command=0.1, resync_after_change=None)
+    try:
+        await take(stream, 3)
+        await client.turn_on(2)
+        assert await next_matching(stream, ChannelUpdate) == ChannelUpdate(2, 100)
+        with pytest.raises(TimeoutError):
+            await take(stream, 1, timeout=0.4)  # no reconnect
+    finally:
+        await stream.aclose()  # type: ignore[attr-defined]
+
+
+async def test_idle_check_reconnects_a_silent_websocket(
+    client: ZeptrionDevice, fake: FakeZeptrionDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("zeptrionair_api.events._IDLE_RECHECK", 0.1)
+    stream = client.events(liveness_interval=0.1, resync_after_change=None)
+    try:
+        await take(stream, 3)
+        fake.skip_change_frames = 1
+        await fake.set_value(1, 100)  # changed at the wall, no frame
+        events = await take(stream, 3)
+        assert events[0] == ChannelUpdate(1, 100)
+        assert events[1] == ConnectionEvent(False, "websocket", events[1].error)  # type: ignore[union-attr]
+        assert events[2] == ConnectionEvent(True, "websocket")
+    finally:
+        await stream.aclose()  # type: ignore[attr-defined]
+
+
+async def test_idle_difference_with_late_frame_keeps_the_websocket(
+    client: ZeptrionDevice, fake: FakeZeptrionDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that ends while idle: its frame arrives within the recheck, so no reconnect."""
+    monkeypatch.setattr("zeptrionair_api.events._IDLE_RECHECK", 0.5)
+    stream = client.events(liveness_interval=0.1, resync_after_change=None)
+    try:
+        await take(stream, 3)
+        fake.channel(1).value = 100  # the device already reads the new value ...
+        await asyncio.sleep(0.25)  # ... the idle check sees it
+        await fake._broadcast({"eid1": {"ch": 1, "val": 100}})  # ... and the frame follows
+        assert await next_matching(stream, ChannelUpdate) == ChannelUpdate(1, 100)
+        with pytest.raises(TimeoutError):
+            await next_matching(stream, ConnectionEvent, timeout=0.8)
+    finally:
+        await stream.aclose()  # type: ignore[attr-defined]

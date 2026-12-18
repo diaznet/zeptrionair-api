@@ -139,10 +139,16 @@ class ChannelUpdate:
 
     ``value`` is 0-100 for lights. For covers, 100 means the motor is running and 0 means it
     stopped. ``None`` means unknown (``-1``).
+
+    ``pushed`` is ``True`` for a change the device pushed (``eid1``, ``chnotify``) and ``False``
+    for a value read with ``chscan`` (after connecting, or the resync after a change). A read
+    value only says what the channel is now, not that it just changed, which matters for covers.
+    It is not part of comparisons.
     """
 
     channel: int
     value: int | None
+    pushed: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

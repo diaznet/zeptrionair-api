@@ -195,3 +195,24 @@ async def test_fake_leds() -> None:
         leds = await client.leds()
         assert leds is not None
         assert leds[2].background == "#ff0000"
+
+
+async def test_program_smartbutton_under_smartfront_path() -> None:
+    """The API document also names /zapi/smartfront/prgm|prgn|prgs; that path is found too."""
+    async with (
+        FakeZeptrionDevice(time_scale=0.05, smartbutton_base="smartfront") as fake,
+        ZeptrionDevice(fake.host) as client,
+    ):
+        assert await client.supports_smartbutton_programming()
+
+        async def press_soon() -> None:
+            await wait_for(lambda: fake.programming["on"])
+            await fake.press_key(4)
+
+        presser = asyncio.create_task(press_soon())
+        assert await client.program_smartbutton([channel_request("192.168.1.50", 1, "on")], wait=30)
+        await presser
+        assert fake.smartbutton_programs[4][0]["bdy"] == "cmd1=on"
+        prgm_paths = [path for method, path, _ in fake.requests if path.endswith("/prgm")]
+        assert prgm_paths[0] == "/zapi/smartbt/prgm"  # tried first, then remembered
+        assert all(p.startswith("/zapi/smartfront/") for p in prgm_paths[1:])

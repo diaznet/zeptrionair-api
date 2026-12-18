@@ -62,6 +62,14 @@ class Command(StrEnum):
     MOVE_CLOSE = "move_close"
 
 
+# Commands that do no harm when they arrive twice. A POST with one of them is sent once more if
+# the connection dropped before any answer; timed moves, toggle and dimming are never repeated.
+REPEATABLE_COMMANDS = frozenset(
+    {"open", "close", "stop", "on", "off"}
+    | {f"store_s{n}" for n in range(1, 5)}
+    | {f"recall_s{n}" for n in range(1, 5)}
+)
+
 TimedAction = Literal["dim_up", "dim_down", "dim", "move_open", "move_close"]
 SceneAction = Literal["recall", "store", "delete"]
 

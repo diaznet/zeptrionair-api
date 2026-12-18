@@ -4,6 +4,22 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- `ZeptrionDevice(fallback_hosts=...)`: further addresses of the same device, e.g. its IP address first and its mDNS name second. If the address in use cannot be connected to, a request goes to the next one right away (nothing was sent, so this is safe for every command); the WebSocket switches on its next attempt. `host`, `hosts`, `use_other_host()` and `drop_host()` (stop using an address that now reaches another device).
+- Event stream: all channels are read once more shortly after a pushed change (`resync_after_change`, default 1.5 s, `None` to turn off), and values that no frame reported are emitted.
+- `const.REPEATABLE_COMMANDS`; a command in it is sent once more if the connection dropped before any answer.
+- Debug log of every key frame (`eid2`).
+- `ChannelUpdate.pushed`: `False` for values read with `chscan` (after connecting, resync), not part of comparisons.
+- Event stream: `backoff_min`, `backoff_max`.
+- Smartbutton programming also under `/zapi/smartfront/prgm|prgn|prgs` (the API document names both paths); the first one that answers is used.
+- Event stream: a WebSocket that stays open but stops sending frames is detected and reconnected. All channels are read shortly after a command sent through the same `ZeptrionDevice` (`check_after_command`, default 2 s, `None` to turn off) and while idle (every `liveness_interval`); a value that changed without a frame is emitted. After a command the WebSocket is reconnected right away; a difference found while idle is read again 3 s later first, so the end frame of a run that is just finishing is not mistaken for silence. `ZeptrionDevice.add_command_listener()` / `remove_command_listener()`.
+- Fake device: `drop_next`, `skip_change_frames`, `request_headers`.
+
+### Changed
+- Every request asks for `Connection: close`: the zApp drops idle connections without notice, and a command over such a connection was lost.
+- The liveness check counts an HTTP 500 from `/zrap/rssi` as alive (some zApps answer 500 there while working normally). On the WebSocket, the idle check now reads all channels instead (see above); `/zrap/rssi` remains the check for the `chnotify` fallback.
+- `docs/protocol.md`: idle connections, repeatable commands, scene recall while moving, missing `eid1`/`eid2`, double presses, key reports while programming; covers on button faces without Smartfront (firmware 01.08.26) also send only `eid1`, without direction.
+
 ## [0.2.1]
 
 ### Added

@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal, Self
 
@@ -17,6 +17,7 @@ from .const import (
     CHANNEL_FIELD_LIMITS,
     DEFAULT_MAX_CONCURRENT_REQUESTS,
     DEFAULT_REQUEST_TIMEOUT,
+    REPEATABLE_COMMANDS,
     Command,
     TimedAction,
     scene_command,
@@ -60,35 +61,84 @@ class ZeptrionDevice:
         self,
         host: str,
         *,
+        fallback_hosts: Sequence[str] = (),
         session: aiohttp.ClientSession | None = None,
         request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
         max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
     ) -> None:
-        host = host.strip().removeprefix("http://").rstrip("/")
-        if not host:
+        self._hosts: list[str] = []
+        for candidate in (host, *fallback_hosts):
+            candidate = candidate.strip().removeprefix("http://").rstrip("/")
+            if candidate and candidate not in self._hosts:
+                self._hosts.append(candidate)
+        if not self._hosts or not host.strip():
             raise ValueError("host must not be empty")
-        self._host = host
         self._session = session
         self._own_session = session is None
         self._timeout = request_timeout
         self._semaphore = asyncio.Semaphore(max_concurrent_requests)
+        self._command_listeners: list[Callable[[], None]] = []
+        self._smartbutton_path: str | None = None
 
     # ------------------------------------------------------------------ basics
 
     @property
     def host(self) -> str:
-        return self._host
+        """The address in use: the first given, or a fallback after it failed."""
+        return self._hosts[0]
+
+    @property
+    def hosts(self) -> tuple[str, ...]:
+        """All known addresses, the one in use first."""
+        return tuple(self._hosts)
 
     @property
     def base_url(self) -> str:
-        return f"http://{self._host}"
+        return f"http://{self.host}"
 
     @property
     def websocket_url(self) -> str:
-        return f"ws://{self._host}/zrap/ws"
+        return f"ws://{self.host}/zrap/ws"
+
+    def add_command_listener(self, listener: Callable[[], None]) -> None:
+        """Call ``listener`` after every channel command sent with this device."""
+        self._command_listeners.append(listener)
+
+    def remove_command_listener(self, listener: Callable[[], None]) -> None:
+        with contextlib.suppress(ValueError):
+            self._command_listeners.remove(listener)
+
+    def _command_done(self) -> None:
+        for listener in list(self._command_listeners):
+            listener()
 
     def __repr__(self) -> str:
-        return f"ZeptrionDevice({self._host!r})"
+        return f"ZeptrionDevice({self.host!r})"
+
+    def use_other_host(self, failed: str | None = None) -> bool:
+        """Switch to the next address, e.g. after the WebSocket could not connect.
+
+        ``failed`` is the address that failed; if another caller has already switched away from
+        it, nothing changes (so two failures at once don't switch back). Returns whether the
+        address in use changed.
+        """
+        if len(self._hosts) < 2 or (failed is not None and self._hosts[0] != failed):
+            return False
+        failed = self._hosts.pop(0)
+        self._hosts.append(failed)
+        _LOGGER.info("%s not reachable, using %s", failed, self._hosts[0])
+        return True
+
+    def drop_host(self) -> bool:
+        """Stop using the address in use for good, e.g. if it now reaches another zApp.
+
+        The last address is never dropped. Returns whether an address was dropped.
+        """
+        if len(self._hosts) < 2:
+            return False
+        dropped = self._hosts.pop(0)
+        _LOGGER.info("Not using %s any more, using %s", dropped, self._hosts[0])
+        return True
 
     async def __aenter__(self) -> Self:
         return self
@@ -126,16 +176,32 @@ class ZeptrionDevice:
         raw_json: str | None = None,
         timeout: float | None = None,
         limit_concurrency: bool = True,
+        resend_if_dropped: bool = False,
     ) -> str:
         """Send a request and return the response body.
 
-        GET requests are retried on connection errors and 5xx responses. POST requests are never
-        retried, because commands such as ``toggle`` are not idempotent. A 302 answer to a POST
-        is the device's normal success response. ``raw_json`` sends a prepared JSON string with
-        minimal headers (the zApp limits some requests to 730 bytes including the header).
+        GET requests are retried on connection errors and 5xx responses. POST requests are not
+        retried, because commands such as ``toggle`` are not idempotent; with
+        ``resend_if_dropped`` (for commands that do no harm twice, see
+        :data:`~zeptrionair_api.const.REPEATABLE_COMMANDS`) a POST is sent once more if the
+        connection dropped before any answer. A 302 answer to a POST is the device's normal
+        success response. ``raw_json`` sends a prepared JSON string with minimal headers (the
+        zApp limits some requests to 730 bytes including the header).
+
+        Every request asks the device to close the connection afterwards, so no idle
+        connection is kept: the zApp drops idle connections without notice, and a command sent
+        over such a connection never arrives. If the address in use cannot be connected to at
+        all, the request goes to the next address (``fallback_hosts``) right away; nothing was
+        sent, so this is safe for every command.
         """
         attempts = 1 + (_GET_RETRIES if method == "GET" else 0)
-        for attempt in range(attempts):
+        if method == "POST" and resend_if_dropped:
+            attempts = 2
+        switches_left = len(self._hosts) - 1
+        attempt = 0
+        while True:
+            host = self.host
+            error: ZeptrionError
             try:
                 if limit_concurrency:
                     async with self._semaphore:
@@ -143,15 +209,22 @@ class ZeptrionDevice:
                             method, path, data, json_body, raw_json, timeout
                         )
                 return await self._request_once(method, path, data, json_body, raw_json, timeout)
-            except (ZeptrionConnectionError, ZeptrionResponseError) as err:
-                retryable = isinstance(err, ZeptrionConnectionError) or (
-                    isinstance(err, ZeptrionResponseError) and err.status >= 500
-                )
-                if not retryable or attempt == attempts - 1:
-                    raise
-                _LOGGER.debug("%s %s failed (%s), retrying", method, path, err)
-                await asyncio.sleep(_RETRY_DELAY * (attempt + 1))
-        raise AssertionError("unreachable")  # pragma: no cover
+            except _NotConnectedError as err:
+                if switches_left > 0 and self.use_other_host(host):
+                    switches_left -= 1
+                    continue
+                error, retryable = err, method == "GET" or resend_if_dropped
+            except _DroppedError as err:
+                error, retryable = err, method == "GET" or resend_if_dropped
+            except ZeptrionConnectionError as err:
+                error, retryable = err, method == "GET"
+            except ZeptrionResponseError as err:
+                error, retryable = err, method == "GET" and err.status >= 500
+            if not retryable or attempt >= attempts - 1:
+                raise error
+            _LOGGER.debug("%s %s failed (%s), retrying", method, path, error)
+            await asyncio.sleep(_RETRY_DELAY * (attempt + 1))
+            attempt += 1
 
     async def _request_once(
         self,
@@ -172,7 +245,11 @@ class ZeptrionDevice:
                 "skip_auto_headers": ("User-Agent", "Accept", "Accept-Encoding"),
             }
         else:
-            extra = {"data": dict(data) if data is not None else None, "json": json_body}
+            extra = {
+                "data": dict(data) if data is not None else None,
+                "json": json_body,
+                "headers": {"Connection": "close"},
+            }
         try:
             async with self.session.request(
                 method,
@@ -184,9 +261,13 @@ class ZeptrionDevice:
                 body = await response.text(errors="replace")
                 status = response.status
         except TimeoutError as err:
-            raise ZeptrionTimeoutError(f"timeout talking to {self._host} ({path})") from err
+            raise ZeptrionTimeoutError(f"timeout talking to {self.host} ({path})") from err
+        except aiohttp.ClientConnectorError as err:
+            raise _NotConnectedError(f"cannot reach {self.host}: {err}") from err
+        except aiohttp.ServerDisconnectedError as err:
+            raise _DroppedError(f"{self.host} closed the connection ({path})") from err
         except aiohttp.ClientError as err:
-            raise ZeptrionConnectionError(f"cannot reach {self._host}: {err}") from err
+            raise ZeptrionConnectionError(f"cannot reach {self.host}: {err}") from err
 
         if status == 404:
             raise ZeptrionNotFoundError(status, path, body)
@@ -276,7 +357,7 @@ class ZeptrionDevice:
         except aiohttp.WSServerHandshakeError:
             return False
         except (aiohttp.ClientError, TimeoutError) as err:
-            raise ZeptrionConnectionError(f"cannot reach {self._host}: {err}") from err
+            raise ZeptrionConnectionError(f"cannot reach {self.host}: {err}") from err
         return True
 
     # ------------------------------------------------------------------ writes
@@ -290,7 +371,13 @@ class ZeptrionDevice:
         """Send one command to one channel (``POST /zrap/chctrl/chN``)."""
         self._check_channel(channel)
         cmd = validate_command(str(command))
-        await self.request("POST", f"/zrap/chctrl/ch{channel}", data={"cmd": cmd})
+        await self.request(
+            "POST",
+            f"/zrap/chctrl/ch{channel}",
+            data={"cmd": cmd},
+            resend_if_dropped=cmd in REPEATABLE_COMMANDS,
+        )
+        self._command_done()
 
     async def send_many(self, commands: Mapping[int, Command | str]) -> None:
         """Send commands to several channels in one request (``POST /zrap/chctrl``)."""
@@ -301,6 +388,7 @@ class ZeptrionDevice:
             self._check_channel(channel)
             data[f"cmd{channel}"] = validate_command(str(command))
         await self.request("POST", "/zrap/chctrl", data=data)
+        self._command_done()
 
     async def set_channel_description(self, channel: int, **fields: str) -> None:
         """Update channel descriptor fields (``name``, ``group``, ``icon``, ``type``, ``cat``)."""
@@ -323,7 +411,16 @@ class ZeptrionDevice:
     # ---------------------------------------------------- Smartbutton programming
 
     async def supports_smartbutton_programming(self) -> bool:
-        return await self._get_optional(f"{smartbutton.SMARTBUTTON_PATH}/prgm") is not None
+        return await self._smartbutton_base() is not None
+
+    async def _smartbutton_base(self) -> str | None:
+        """The path prefix of the Smartbutton programming resources, or ``None``."""
+        if self._smartbutton_path is None:
+            for base in smartbutton.SMARTBUTTON_PATHS:
+                if await self._get_optional(f"{base}/prgm") is not None:
+                    self._smartbutton_path = base
+                    break
+        return self._smartbutton_path
 
     async def program_smartbutton(
         self,
@@ -343,12 +440,15 @@ class ZeptrionDevice:
         if not 10 <= wait <= 300:
             raise ValueError("wait must be between 10 and 300 seconds")
         body = smartbutton.encode(requests)
-        size = smartbutton.request_size(self._host, body)
+        size = smartbutton.request_size(self.host, body)
         if size > smartbutton.MAX_REQUEST_BYTES:
             raise smartbutton.SmartbuttonProgramTooLongError(size)
-        if not await self.supports_smartbutton_programming():
-            raise ZeptrionNotSupportedError(f"{self._host} cannot program Smartbuttons")
-        base = smartbutton.SMARTBUTTON_PATH
+        base = await self._smartbutton_base()
+        if base is None:
+            raise ZeptrionNotSupportedError(f"{self.host} cannot program Smartbuttons")
+        size = smartbutton.request_size(self.host, body, base)
+        if size > smartbutton.MAX_REQUEST_BYTES:
+            raise smartbutton.SmartbuttonProgramTooLongError(size)
         await self.request("POST", f"{base}/prgm", json_body={"on": True, "ntm": wait})
         try:
             answer = await self.request(
@@ -421,6 +521,10 @@ class ZeptrionDevice:
         keys: Sequence[KeyFunction] | None = None,
         reconnect: bool = True,
         liveness_interval: float = 60.0,
+        resync_after_change: float | None = 1.5,
+        check_after_command: float | None = 2.0,
+        backoff_min: float | None = None,
+        backoff_max: float | None = None,
     ) -> AsyncIterator[Event]:
         """Stream events from the device until the iterator is closed.
 
@@ -434,7 +538,19 @@ class ZeptrionDevice:
             keys=keys,
             reconnect=reconnect,
             liveness_interval=liveness_interval,
+            resync_after_change=resync_after_change,
+            check_after_command=check_after_command,
+            backoff_min=backoff_min,
+            backoff_max=backoff_max,
         ).__aiter__()
 
 
 __all__ = ["ZeptrionDevice", "ZeptrionError"]
+
+
+class _NotConnectedError(ZeptrionConnectionError):
+    """Internal: no connection could be made, so nothing reached the device."""
+
+
+class _DroppedError(ZeptrionConnectionError):
+    """Internal: the device closed the connection before answering."""

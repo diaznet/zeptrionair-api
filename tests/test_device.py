@@ -295,3 +295,59 @@ async def test_session_handling(fake: FakeZeptrionDevice) -> None:
 
     with pytest.raises(ValueError, match="host"):
         ZeptrionDevice("  ")
+
+
+# ------------------------------------------------- addresses, connections, resending
+
+
+async def test_fallback_host_when_first_is_unreachable(fake: FakeZeptrionDevice) -> None:
+    dead = f"127.0.0.1:{_free_port()}"
+    async with ZeptrionDevice(dead, fallback_hosts=[fake.host]) as client:
+        assert client.hosts == (dead, fake.host)
+        assert (await client.identify()).serial == "99990001"
+        assert client.host == fake.host
+        # a command that never left may go to the other address too
+        client.use_other_host()
+        assert client.host == dead
+        await client.turn_on(1)
+        assert client.host == fake.host
+        assert fake.requests[-1][0] == "POST"
+
+
+async def test_use_other_host_only_from_the_failed_one(fake: FakeZeptrionDevice) -> None:
+    async with ZeptrionDevice("192.168.1.50", fallback_hosts=["zapp-12345678.local"]) as client:
+        assert not client.use_other_host("zapp-12345678.local")
+        assert client.host == "192.168.1.50"
+        assert client.use_other_host("192.168.1.50")
+        assert client.host == "zapp-12345678.local"
+        assert client.drop_host()
+        assert client.hosts == ("192.168.1.50",)
+        assert not client.drop_host()
+        assert not client.use_other_host()
+
+
+async def test_every_request_closes_its_connection(
+    client: ZeptrionDevice, fake: FakeZeptrionDevice
+) -> None:
+    await client.identify()
+    await client.turn_on(1)
+    assert all(h.get("Connection", "").lower() == "close" for h in fake.request_headers)
+
+
+async def test_repeatable_command_resent_after_dropped_connection(
+    client: ZeptrionDevice, fake: FakeZeptrionDevice
+) -> None:
+    fake.drop_next = 1
+    await client.turn_on(1)
+    posts = [r for r in fake.requests if r[0] == "POST"]
+    assert len(posts) == 2
+    await wait_for(lambda: fake.channel(1).value == 100)
+
+
+async def test_timed_command_not_resent_after_dropped_connection(
+    client: ZeptrionDevice, fake: FakeZeptrionDevice
+) -> None:
+    fake.drop_next = 1
+    with pytest.raises(ZeptrionConnectionError):
+        await client.dim_up(1, 500)
+    assert len([r for r in fake.requests if r[0] == "POST"]) == 1
