@@ -18,7 +18,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 ### Changed
 - Every request asks for `Connection: close`: the zApp drops idle connections without notice, and a command over such a connection was lost.
 - The liveness check counts an HTTP 500 from `/zrap/rssi` as alive (some zApps answer 500 there while working normally). On the WebSocket, the idle check now reads all channels instead (see above); `/zrap/rssi` remains the check for the `chnotify` fallback.
-- `docs/protocol.md`: idle connections, repeatable commands, scene recall while moving, missing `eid1`/`eid2`, double presses, key reports while programming.
+- `docs/protocol.md`: idle connections, repeatable commands, scene recall while moving, missing `eid1`/`eid2`, double presses, key reports while programming; covers on button faces without Smartfront (firmware 01.08.26) also send only `eid1`, without direction.
 
 ## [0.2.1]
 

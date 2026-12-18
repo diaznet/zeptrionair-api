@@ -124,6 +124,8 @@ Present only when a Smartfront is fitted; otherwise the endpoints return 404.
 
 [OBS] Without a Smartfront (older button faces, seen on 3340-2-B and 3340-4-B): every `/zapi/*` path tested returns 404, including `/zapi/smartbt/prgm`. Wall keys still work, but the WebSocket only sends `eid1` when a channel value changes. There is no `eid2`, and nothing at all while a key is held to dim, so a client can't see key presses or hold times on these devices.
 
+[OBS] The same holds for covers and for older firmware: on a 3340-2-B with two covers and firmware 01.08.26 (capture by heldchen, 2026-11-22), down, stop and up with the wall keys on both channels produced only `eid1` frames, `val` 100 when a run started and 0 when it stopped, and no `eid2`. Nothing in these frames says which key was pressed or which direction the cover is moving; a client can only see that a channel started or stopped.
+
 **`GET /zapi/smartfront/id`**
 ```json
 {"btfu":"0,0,1000,1000,8501,8602,4501,4602","sw":"01.01.08","hw":"01.00.00","sys":"ZEPTRION","sid":"1","type":"920-3302.36.ZU"}
